@@ -64,6 +64,12 @@ module "carshub_vpc" {
       role                     = "ACTIVE"
       private_ip_google_access = true
       ip_cidr_range            = "10.2.20.0/24"
+    },
+    {
+      name                     = "carshub-media-update-function-subnet-${var.environment}"
+      region                   = var.location
+      private_ip_google_access = true
+      ip_cidr_range            = "10.30.0.0/24"
     }
   ]
   firewall_data = [
@@ -197,19 +203,19 @@ module "carshub_vpc" {
 # -----------------------------------------------------------------------------------------
 # Serverless VPC Connectors
 # -----------------------------------------------------------------------------------------
-module "carshub_vpc_connectors" {
-  source   = "../../../modules/network/vpc-connector"
-  vpc_name = module.carshub_vpc.vpc_name
-  serverless_vpc_connectors = [
-    {
-      name          = "carshub-connector-${var.environment}"
-      ip_cidr_range = "10.8.0.0/28"
-      min_instances = 2
-      max_instances = 3
-      machine_type  = "e2-micro"
-    }
-  ]
-}
+# module "carshub_vpc_connectors" {
+#   source   = "../../../modules/network/vpc-connector"
+#   vpc_name = module.carshub_vpc.vpc_name
+#   serverless_vpc_connectors = [
+#     {
+#       name          = "carshub-connector-${var.environment}"
+#       ip_cidr_range = "10.8.0.0/28"
+#       min_instances = 2
+#       max_instances = 3
+#       machine_type  = "e2-micro"
+#     }
+#   ]
+# }
 
 # --------------------------------------------------------------------------
 # NAT Gateway and Cloud Router Configuration
@@ -283,18 +289,23 @@ module "carshub_frontend_instance" {
   assign_public_ip       = false
   network_tags           = ["carshub-frontend"]
   create_service_account = true
+
   service_account_roles = [
     "roles/logging.logWriter",
     "roles/monitoring.metricWriter",
   ]
+
   startup_script = templatefile("${path.module}/../../../scripts/user_data_frontend.sh", {
     BASE_URL = "http://${module.backend_lb.lb_ip_address}"
     CDN_URL  = module.carshub_cdn.lb_ip_address
   })
+
   labels = {
     name        = "frontend-template-${var.environment}"
     environment = var.environment
   }
+
+  depends_on = [module.cloud_nat]
 }
 
 module "carshub_backend_instance" {
@@ -311,19 +322,26 @@ module "carshub_backend_instance" {
   assign_public_ip       = false
   network_tags           = ["carshub-backend"]
   create_service_account = true
+
   service_account_roles = [
     "roles/logging.logWriter",
     "roles/monitoring.metricWriter",
+    "roles/secretmanager.secretAccessor",
   ]
+
   startup_script = templatefile("${path.module}/../../../scripts/user_data_backend.sh", {
-    DB_PATH = module.carshub_db.db_ip_address
-    CREDS   = module.carshub_sql_password_secret.secret_data
-    UN      = module.carshub_sql_username_secret.secret_data
+    PROJECT_ID         = var.project_id
+    ENV                = var.environment
+    DB_PATH            = module.carshub_db.db_ip_address
+    DB_USERNAME_SECRET = module.carshub_sql_username_secret.secret_id
+    DB_PASSWORD_SECRET = module.carshub_sql_password_secret.secret_id
   })
+
   labels = {
     name        = "backend-template-${var.environment}"
     environment = var.environment
   }
+  depends_on = [module.cloud_nat]
 }
 
 # -----------------------------------------------------------------------------------------
@@ -356,6 +374,7 @@ module "carshub_frontend_mig" {
     name        = "carshub-frontend-mig-${var.environment}"
     environment = var.environment
   }
+  depends_on = [module.carshub_frontend_instance]
 }
 
 module "carshub_backend_mig" {
@@ -385,6 +404,7 @@ module "carshub_backend_mig" {
     name        = "carshub-backend-mig-${var.environment}"
     environment = var.environment
   }
+  depends_on = [module.carshub_backend_instance]
 }
 
 # -----------------------------------------------------------------------------------------
@@ -580,14 +600,15 @@ module "carshub_db" {
   db_user                     = module.carshub_sql_username_secret.secret_data
   db_version                  = "MYSQL_8_0"
   location                    = var.location
-  tier                        = "db-custom-2-8192"
+  tier                        = "db-f1-micro"
   availability_type           = "REGIONAL"
-  disk_size                   = 100 # GB
+  disk_size                   = 10 # GB
   disk_type                   = "PD_SSD"
   disk_autoresize             = true
-  disk_autoresize_limit       = 500 # GB
+  disk_autoresize_limit       = 50 # GB
   ipv4_enabled                = false
   deletion_protection_enabled = false # true for production
+
   backup_configuration = [
     {
       enabled                        = true
@@ -603,6 +624,7 @@ module "carshub_db" {
       ]
     }
   ]
+
   database_flags = [
     {
       name  = "general_log"
@@ -692,6 +714,7 @@ module "carshub_media_update_function" {
       bucket = module.carshub_media_bucket_code.bucket_name
       object = module.carshub_media_bucket_code.bucket_objects["carshub_media_function_code.zip"].name
     }
+
     build_environment_variables = {
       DB_USER     = module.carshub_db.db_user
       DB_NAME     = module.carshub_db.db_name
@@ -710,8 +733,16 @@ module "carshub_media_update_function" {
     ingress_settings                 = "ALLOW_INTERNAL_ONLY"
     all_traffic_on_latest_revision   = true
     service_account_email            = module.carshub_function_app_service_account.sa_email
-    vpc_connector                    = module.carshub_vpc_connectors.vpc_connectors[0].id
-    vpc_connector_egress_settings    = "ALL_TRAFFIC"
+    # vpc_connector                    = module.carshub_vpc_connectors.vpc_connectors[0].id
+    # vpc_connector_egress_settings = "PRIVATE_RANGES_ONLY"
+
+    direct_vpc_egress = "VPC_EGRESS_PRIVATE_RANGES_ONLY"
+    direct_vpc_network_interface = [
+      {
+        network    = module.carshub_vpc.vpc_id
+        subnetwork = module.carshub_vpc.subnets["carshub-media-update-function-subnet-${var.environment}"].name
+      }
+    ]
   }
 
   event_trigger = {

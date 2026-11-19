@@ -279,11 +279,14 @@ module "carshub_backend_instance" {
   service_account_roles = [
     "roles/logging.logWriter",
     "roles/monitoring.metricWriter",
+    "roles/secretmanager.secretAccessor",
   ]
   startup_script = templatefile("${path.module}/../../../scripts/user_data_backend.sh", {
-    DB_PATH = module.carshub_db.db_ip_address
-    CREDS   = module.carshub_sql_password_secret.secret_data
-    UN      = module.carshub_sql_username_secret.secret_id
+    PROJECT_ID         = var.project_id
+    ENV                = var.environment
+    DB_PATH            = module.carshub_db.db_ip_address
+    DB_USERNAME_SECRET = module.carshub_sql_username_secret.secret_id
+    DB_PASSWORD_SECRET = module.carshub_sql_password_secret.secret_id
   })
   labels = {
     name        = "backend-template-${var.environment}"
