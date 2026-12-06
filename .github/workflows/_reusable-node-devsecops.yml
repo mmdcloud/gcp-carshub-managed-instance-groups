@@ -1,0 +1,417 @@
+name: Reusable Node.js DevSecOps Pipeline
+
+on:
+  workflow_call:
+    inputs:
+      service_name:
+        description: Service identifier (frontend or backend)
+        required: true
+        type: string
+      working_directory:
+        description: Relative path to the Node.js service
+        required: true
+        type: string
+      startup_script_path:
+        description: Relative path to the VM startup script to include in IaC/secret scans
+        required: true
+        type: string
+      checkout_ref:
+        description: Git ref or SHA to check out and validate
+        required: true
+        type: string
+      node_version:
+        description: Node.js major version (aligned with VM NODE_MAJOR)
+        required: false
+        type: string
+        default: '22'
+      run_lint:
+        description: Whether to run eslint/lint checks
+        required: false
+        type: boolean
+        default: true
+      run_typecheck:
+        description: Whether to run tsc --noEmit
+        required: false
+        type: boolean
+        default: false
+      run_tests:
+        description: Whether to run unit tests (npm test)
+        required: false
+        type: boolean
+        default: false
+      should_package:
+        description: Whether to create, attest, and upload a deployable release tarball
+        required: false
+        type: boolean
+        default: true
+      build_env_base_url:
+        description: Optional BASE_URL for Next.js build (uses CI placeholder if omitted)
+        required: false
+        type: string
+        default: ''
+      build_env_cdn_url:
+        description: Optional CDN_URL for Next.js build (uses CI placeholder if omitted)
+        required: false
+        type: string
+        default: ''
+      fail_on_audit:
+        description: Fail pipeline on high/critical npm audit findings
+        required: false
+        type: boolean
+        default: true
+      fail_on_trivy:
+        description: Fail pipeline on HIGH/CRITICAL Trivy vulnerabilities or misconfigurations
+        required: false
+        type: boolean
+        default: true
+    outputs:
+      artifact_name:
+        description: GitHub Actions workflow artifact name containing tarball, checksum, and SBOM
+        value: ${{ jobs.build_test_package.outputs.artifact_name }}
+      tarball_filename:
+        description: Release tarball filename
+        value: ${{ jobs.build_test_package.outputs.tarball_filename }}
+      artifact_sha256:
+        description: SHA-256 digest of the release tarball
+        value: ${{ jobs.build_test_package.outputs.artifact_sha256 }}
+      sbom_filename:
+        description: CycloneDX SBOM filename
+        value: ${{ jobs.build_test_package.outputs.sbom_filename }}
+      short_sha:
+        description: Short commit SHA of the checked-out revision
+        value: ${{ jobs.build_test_package.outputs.short_sha }}
+
+permissions: {}
+
+jobs:
+  secrets_and_vulnerability_scan:
+    name: Secrets & Vulnerability Scan (${{ inputs.service_name }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ inputs.checkout_ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Secret scan with Gitleaks (verified binary)
+        env:
+          SERVICE_DIR: ${{ inputs.working_directory }}
+          STARTUP_SCRIPT: ${{ inputs.startup_script_path }}
+          GITLEAKS_VERSION: '8.24.0'
+        run: |
+          set -euo pipefail
+          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" -o /tmp/gitleaks.tar.gz
+          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_checksums.txt" -o /tmp/gitleaks_checksums.txt
+          (cd /tmp && grep "gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" gitleaks_checksums.txt | sha256sum -c -)
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+          chmod +x /tmp/gitleaks
+
+          # Scan current working tree of the service + startup script without leaking secret values
+          mkdir -p /tmp/scan-scope
+          cp -a "$SERVICE_DIR" /tmp/scan-scope/service
+          cp -a "$STARTUP_SCRIPT" /tmp/scan-scope/startup.sh
+          /tmp/gitleaks detect \
+            --source /tmp/scan-scope \
+            --no-git \
+            --redact \
+            --report-format sarif \
+            --report-path /tmp/gitleaks.sarif \
+            --exit-code 1
+
+      - name: Upload Gitleaks SARIF
+        if: always() && hashFiles('/tmp/gitleaks.sarif') != ''
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@9b3254085494b55a0f7c4c2b3d2d52cc712ce370 # v3.28.10
+        with:
+          sarif_file: /tmp/gitleaks.sarif
+          category: gitleaks-${{ inputs.service_name }}
+
+      - name: ShellCheck startup script
+        env:
+          STARTUP_SCRIPT: ${{ inputs.startup_script_path }}
+        run: |
+          set -euo pipefail
+          shellcheck --severity=error "$STARTUP_SCRIPT"
+
+      - name: Trivy FS & IaC Scan (SARIF)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: ${{ inputs.working_directory }}
+          scanners: vuln,secret,misconfig
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          format: sarif
+          output: trivy-results.sarif
+          exit-code: '0'
+
+      - name: Upload Trivy SARIF
+        if: always() && hashFiles('trivy-results.sarif') != ''
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@9b3254085494b55a0f7c4c2b3d2d52cc712ce370 # v3.28.10
+        with:
+          sarif_file: trivy-results.sarif
+          category: trivy-${{ inputs.service_name }}
+
+      - name: Enforce Trivy vulnerability & misconfig gate
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: ${{ inputs.working_directory }}
+          scanners: vuln,secret,misconfig
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          format: table
+          exit-code: ${{ inputs.fail_on_trivy && '1' || '0' }}
+
+  codeql_sast:
+    name: CodeQL SAST (${{ inputs.service_name }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ inputs.checkout_ref }}
+          persist-credentials: false
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@9b3254085494b55a0f7c4c2b3d2d52cc712ce370 # v3.28.10
+        with:
+          languages: javascript-typescript
+          queries: security-extended
+          config: |
+            paths:
+              - ${{ inputs.working_directory }}
+
+      - name: Perform CodeQL Analysis
+        continue-on-error: true
+        uses: github/codeql-action/analyze@9b3254085494b55a0f7c4c2b3d2d52cc712ce370 # v3.28.10
+        with:
+          category: /language:javascript-typescript-${{ inputs.service_name }}
+
+  build_test_package:
+    name: Build, Test, Audit & SBOM (${{ inputs.service_name }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    needs: [secrets_and_vulnerability_scan, codeql_sast]
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+
+    outputs:
+      artifact_name: ${{ steps.package.outputs.artifact_name }}
+      tarball_filename: ${{ steps.package.outputs.tarball_filename }}
+      artifact_sha256: ${{ steps.package.outputs.artifact_sha256 }}
+      sbom_filename: ${{ steps.package.outputs.sbom_filename }}
+      short_sha: ${{ steps.meta.outputs.short_sha }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ inputs.checkout_ref }}
+          persist-credentials: false
+
+      - name: Derive commit metadata
+        id: meta
+        run: |
+          set -euo pipefail
+          SHORT_SHA=$(git rev-parse --short=12 HEAD)
+          FULL_SHA=$(git rev-parse HEAD)
+          echo "short_sha=$SHORT_SHA" >> "$GITHUB_OUTPUT"
+          echo "full_sha=$FULL_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Node.js ${{ inputs.node_version }}
+        uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af # v4.1.0
+        with:
+          node-version: ${{ inputs.node_version }}
+
+      - name: Install dependencies
+        env:
+          WORKDIR: ${{ inputs.working_directory }}
+        run: |
+          set -euo pipefail
+          cd "$WORKDIR"
+          if [ -f package-lock.json ]; then
+            npm ci --no-audit --no-fund
+          else
+            echo "::warning::No package-lock.json in $WORKDIR; falling back to npm install. Commit a lockfile for reproducible builds."
+            npm install --no-audit --no-fund
+          fi
+
+      - name: Dependency audit (SCA - production dependencies)
+        env:
+          WORKDIR: ${{ inputs.working_directory }}
+          FAIL_ON_AUDIT: ${{ inputs.fail_on_audit }}
+        run: |
+          set -euo pipefail
+          cd "$WORKDIR"
+          if [ ! -f package-lock.json ]; then
+            npm install --package-lock-only --ignore-scripts --no-audit --no-fund
+          fi
+          if [ "$FAIL_ON_AUDIT" = "true" ]; then
+            npm audit --omit=dev --audit-level=high
+          else
+            npm audit --omit=dev --audit-level=high || echo "::warning::npm audit reported high/critical vulnerabilities"
+          fi
+
+      - name: Typecheck
+        if: inputs.run_typecheck
+        env:
+          WORKDIR: ${{ inputs.working_directory }}
+        run: |
+          set -euo pipefail
+          cd "$WORKDIR"
+          npx tsc --noEmit
+
+      - name: Lint (non-mutating)
+        if: inputs.run_lint
+        env:
+          WORKDIR: ${{ inputs.working_directory }}
+          SERVICE_NAME: ${{ inputs.service_name }}
+        run: |
+          set -euo pipefail
+          cd "$WORKDIR"
+          if [ "$SERVICE_NAME" = "backend" ]; then
+            npx eslint "src/**/*.ts" "test/**/*.ts"
+          else
+            npm run lint
+          fi
+
+      - name: Run unit tests
+        if: inputs.run_tests
+        env:
+          WORKDIR: ${{ inputs.working_directory }}
+        run: |
+          set -euo pipefail
+          cd "$WORKDIR"
+          npm test -- --ci --coverage
+
+      - name: Build application
+        env:
+          WORKDIR: ${{ inputs.working_directory }}
+          SERVICE_NAME: ${{ inputs.service_name }}
+          INPUT_BASE_URL: ${{ inputs.build_env_base_url }}
+          INPUT_CDN_URL: ${{ inputs.build_env_cdn_url }}
+        run: |
+          set -euo pipefail
+          cd "$WORKDIR"
+          if [ "$SERVICE_NAME" = "frontend" ]; then
+            export NEXT_TELEMETRY_DISABLED=1
+            export BASE_URL="${INPUT_BASE_URL:-http://localhost:3000}"
+            export CDN_URL="${INPUT_CDN_URL:-localhost}"
+            npm run build
+            test -f .next/BUILD_ID
+          else
+            npm run build
+            test -f dist/main.js
+          fi
+
+      - name: Generate CycloneDX SBOM
+        id: sbom
+        env:
+          SERVICE_NAME: ${{ inputs.service_name }}
+          SHORT_SHA: ${{ steps.meta.outputs.short_sha }}
+        uses: anchore/sbom-action@f325610c9f50a54015d37c8d16cb3b0e2c8f4de0 # v0.18.0
+        with:
+          path: ${{ inputs.working_directory }}
+          format: cyclonedx-json
+          output-file: sbom-${{ inputs.service_name }}-${{ steps.meta.outputs.short_sha }}.cdx.json
+
+      - name: Package immutable release tarball
+        id: package
+        if: inputs.should_package
+        env:
+          WORKDIR: ${{ inputs.working_directory }}
+          SERVICE_NAME: ${{ inputs.service_name }}
+          SHORT_SHA: ${{ steps.meta.outputs.short_sha }}
+          INPUT_BASE_URL: ${{ inputs.build_env_base_url }}
+          INPUT_CDN_URL: ${{ inputs.build_env_cdn_url }}
+        run: |
+          set -euo pipefail
+          OUT_DIR="$RUNNER_TEMP/dist-pkg"
+          STAGE_DIR="$RUNNER_TEMP/stage"
+          mkdir -p "$OUT_DIR" "$STAGE_DIR"
+
+          TARBALL="carshub-${SERVICE_NAME}-${SHORT_SHA}.tar.gz"
+          SBOM_FILE="sbom-${SERVICE_NAME}-${SHORT_SHA}.cdx.json"
+
+          if [ "$SERVICE_NAME" = "backend" ]; then
+            # NestJS reads .env at runtime; ship pre-built dist/ + manifests
+            cp -a "$WORKDIR/dist" "$STAGE_DIR/dist"
+            cp -a "$WORKDIR/package.json" "$STAGE_DIR/"
+            [ -f "$WORKDIR/package-lock.json" ] && cp -a "$WORKDIR/package-lock.json" "$STAGE_DIR/"
+            [ -f "$WORKDIR/nest-cli.json" ] && cp -a "$WORKDIR/nest-cli.json" "$STAGE_DIR/"
+            [ -d "$WORKDIR/scripts" ] && cp -a "$WORKDIR/scripts" "$STAGE_DIR/scripts"
+          else
+            # Next.js bakes BASE_URL & CDN_URL at build time.
+            # Include pre-built .next ONLY when real env values were supplied; otherwise ship source so the VM builds with Terraform .env.
+            if [ -n "$INPUT_BASE_URL" ] && [ -n "$INPUT_CDN_URL" ]; then
+              cp -a "$WORKDIR/.next" "$STAGE_DIR/.next"
+            fi
+            cp -a "$WORKDIR/public" "$STAGE_DIR/public"
+            cp -a "$WORKDIR/src" "$STAGE_DIR/src"
+            for f in package.json package-lock.json next.config.mjs middleware.js tsconfig.json tailwind.config.ts postcss.config.js jsvectormap.d.ts next-env.d.ts; do
+              [ -f "$WORKDIR/$f" ] && cp -a "$WORKDIR/$f" "$STAGE_DIR/$f"
+            done
+          fi
+
+          tar --sort=name --owner=0 --group=0 --numeric-owner -czf "$OUT_DIR/$TARBALL" -C "$STAGE_DIR" .
+          (cd "$OUT_DIR" && sha256sum "$TARBALL" > "${TARBALL}.sha256")
+          SHA256=$(awk '{print $1}' "$OUT_DIR/${TARBALL}.sha256")
+          cp "$SBOM_FILE" "$OUT_DIR/$SBOM_FILE"
+
+          ARTIFACT_NAME="carshub-${SERVICE_NAME}-${SHORT_SHA}"
+          echo "artifact_name=$ARTIFACT_NAME" >> "$GITHUB_OUTPUT"
+          echo "tarball_filename=$TARBALL" >> "$GITHUB_OUTPUT"
+          echo "artifact_sha256=$SHA256" >> "$GITHUB_OUTPUT"
+          echo "sbom_filename=$SBOM_FILE" >> "$GITHUB_OUTPUT"
+
+      - name: Attest SLSA Build Provenance
+        if: inputs.should_package && github.event_name != 'pull_request'
+        continue-on-error: true
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        with:
+          subject-path: ${{ runner.temp }}/dist-pkg/${{ steps.package.outputs.tarball_filename }}
+
+      - name: Upload build artifact & SBOM
+        if: inputs.should_package
+        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4.6.0
+        with:
+          name: ${{ steps.package.outputs.artifact_name }}
+          path: ${{ runner.temp }}/dist-pkg/*
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Write DevSecOps Summary
+        if: always()
+        env:
+          SERVICE_NAME: ${{ inputs.service_name }}
+          SHORT_SHA: ${{ steps.meta.outputs.short_sha }}
+          TARBALL: ${{ steps.package.outputs.tarball_filename }}
+          SHA256: ${{ steps.package.outputs.artifact_sha256 }}
+        run: |
+          {
+            echo "### DevSecOps Gate — \`${SERVICE_NAME}\` (\`${SHORT_SHA}\`)"
+            echo "- Gitleaks secret scan & ShellCheck: completed"
+            echo "- Trivy vulnerability & misconfiguration scan: completed"
+            echo "- CodeQL SAST (\`javascript-typescript-${SERVICE_NAME}\`): completed"
+            echo "- CycloneDX SBOM generated"
+            if [ -n "${TARBALL:-}" ]; then
+              echo "- Artifact: \`${TARBALL}\` (sha256: \`${SHA256}\`)"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

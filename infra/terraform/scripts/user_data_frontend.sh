@@ -21,6 +21,26 @@ cd /
 retry() { local n; for n in 1 2 3 4 5; do "$@" && return 0; echo "retry $n failed: $*" >&2; sleep 15; done; return 1; }
 apt_get() { retry apt-get -o DPkg::Lock::Timeout=300 -y "$@"; }
 run_as_app() { sudo -u "$APP_USER" -H env PATH=/usr/local/bin:/usr/bin:/bin bash -c "cd '$APP_DIR' && $1"; }
+get_metadata() {
+  curl -sf -H 'Metadata-Flavor: Google' \
+    "http://metadata.google.internal/computeMetadata/v1/instance/attributes/$1" 2>/dev/null || true
+}
+download_gcs_artifact() {
+  local uri="$1" dest="$2" expected_sha="$3"
+  local bucket object encoded_object token
+  bucket=$(printf '%s' "$uri" | sed -E 's#^gs://([^/]+)/.*#\1#')
+  object=$(printf '%s' "$uri" | sed -E 's#^gs://[^/]+/(.*)#\1#')
+  encoded_object=$(python3 -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$object")
+  token=$(curl -sf -H 'Metadata-Flavor: Google' \
+    'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token' \
+    | python3 -c 'import sys,json; print(json.load(sys.stdin)["access_token"])')
+  curl -sfL -H "Authorization: Bearer $token" \
+    "https://storage.googleapis.com/storage/v1/b/$bucket/o/$encoded_object?alt=media" \
+    -o "$dest"
+  if [ -n "$expected_sha" ]; then
+    echo "$expected_sha  $dest" | sha256sum -c -
+  fi
+}
 
 # ---- Reboot fast-path: already built, systemd (pm2-carshub) restarts the app ----
 if [ -f "$MARKER" ]; then
@@ -41,11 +61,29 @@ node -v && npm -v
 
 echo "== App user and code =="
 id "$APP_USER" &>/dev/null || useradd --system --create-home --shell /usr/sbin/nologin "$APP_USER"
-rm -rf /tmp/repo "$APP_DIR"
-retry git clone --depth 1 --branch "$REPO_REF" "$REPO_URL" /tmp/repo
+META_REPO_REF=$(get_metadata "carshub-repo-ref")
+META_ARTIFACT_URI=$(get_metadata "carshub-artifact-uri")
+META_ARTIFACT_SHA256=$(get_metadata "carshub-artifact-sha256")
+if [ -n "$META_REPO_REF" ]; then
+  REPO_REF="$META_REPO_REF"
+fi
+
+rm -rf /tmp/repo /tmp/app-artifact.tar.gz "$APP_DIR"
 mkdir -p "$APP_DIR"
-cp -a "/tmp/repo/$APP_SUBDIR/." "$APP_DIR/"
-rm -rf /tmp/repo
+if [ -n "$META_ARTIFACT_URI" ]; then
+  echo "Fetching release artifact: $META_ARTIFACT_URI"
+  retry download_gcs_artifact "$META_ARTIFACT_URI" /tmp/app-artifact.tar.gz "$META_ARTIFACT_SHA256"
+  tar -xzf /tmp/app-artifact.tar.gz -C "$APP_DIR"
+  rm -f /tmp/app-artifact.tar.gz
+else
+  echo "Fetching source ref: $REPO_REF"
+  git init /tmp/repo
+  git -C /tmp/repo remote add origin "$REPO_URL"
+  retry git -C /tmp/repo fetch --depth 1 origin "$REPO_REF"
+  git -C /tmp/repo checkout --detach FETCH_HEAD
+  cp -a "/tmp/repo/$APP_SUBDIR/." "$APP_DIR/"
+  rm -rf /tmp/repo
+fi
 
 umask 077
 cat > "$APP_DIR/.env" <<EOF
@@ -79,8 +117,15 @@ EOF
 chown -R "$APP_USER:$APP_USER" "$APP_DIR"
 
 echo "== Build =="
-run_as_app "npm ci --no-audit --no-fund || npm install --no-audit --no-fund"
-run_as_app "NEXT_TELEMETRY_DISABLED=1 npm run build"
+if [ -f "$APP_DIR/.next/BUILD_ID" ]; then
+  echo "Using pre-built Next.js artifact"
+  if [ ! -f "$APP_DIR/node_modules/next/dist/bin/next" ]; then
+    run_as_app "npm ci --omit=dev --no-audit --no-fund || npm install --omit=dev --no-audit --no-fund"
+  fi
+else
+  run_as_app "npm ci --no-audit --no-fund || npm install --no-audit --no-fund"
+  run_as_app "NEXT_TELEMETRY_DISABLED=1 npm run build"
+fi
 test -f "$APP_DIR/.next/BUILD_ID"
 test -f "$APP_DIR/node_modules/next/dist/bin/next"
 

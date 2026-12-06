@@ -1,0 +1,50 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    labels:
+      - dependencies
+      - github-actions
+      - security
+
+  - package-ecosystem: npm
+    directory: /src/frontend
+    schedule:
+      interval: weekly
+      day: monday
+    labels:
+      - dependencies
+      - frontend
+      - security
+
+  - package-ecosystem: npm
+    directory: /src/backend/api
+    schedule:
+      interval: weekly
+      day: monday
+    labels:
+      - dependencies
+      - backend
+      - security
+
+  - package-ecosystem: pip
+    directory: /src/backend/cloud-function
+    schedule:
+      interval: weekly
+      day: monday
+    labels:
+      - dependencies
+      - cloud-function
+      - security
+
+  - package-ecosystem: terraform
+    directory: /infra/terraform/shared/github-wif
+    schedule:
+      interval: weekly
+      day: monday
+    labels:
+      - dependencies
+      - terraform

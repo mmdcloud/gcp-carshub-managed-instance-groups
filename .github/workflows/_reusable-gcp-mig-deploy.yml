@@ -1,0 +1,399 @@
+name: Reusable GCP MIG Deploy (WIF)
+
+on:
+  workflow_call:
+    inputs:
+      service_name:
+        description: Service identifier (frontend or backend)
+        required: true
+        type: string
+      environment:
+        description: Target environment (dev, staging, prod)
+        required: true
+        type: string
+      region:
+        description: GCP region for the regional MIG (us-central1 or us-east1)
+        required: true
+        type: string
+      git_ref:
+        description: Full commit SHA or Git ref being deployed
+        required: true
+        type: string
+      short_sha:
+        description: Short commit SHA
+        required: true
+        type: string
+      artifact_name:
+        description: GitHub Actions artifact name
+        required: true
+        type: string
+      tarball_filename:
+        description: Tarball filename inside artifact
+        required: true
+        type: string
+      artifact_sha256:
+        description: Expected SHA-256 of tarball
+        required: true
+        type: string
+      sbom_filename:
+        description: SBOM filename inside artifact
+        required: true
+        type: string
+      dry_run:
+        description: Validate WIF, MIG, and template cloning plan without mutating GCP
+        required: false
+        type: boolean
+        default: false
+    secrets:
+      GCP_WIF_PROVIDER:
+        required: false
+      GCP_FRONTEND_SERVICE_ACCOUNT:
+        required: false
+      GCP_BACKEND_SERVICE_ACCOUNT:
+        required: false
+      GCP_SERVICE_ACCOUNT:
+        required: false
+
+permissions: {}
+
+jobs:
+  deploy_mig:
+    name: Deploy ${{ inputs.service_name }} -> ${{ inputs.environment }} (${{ inputs.region }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: ${{ inputs.environment }}
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Resolve WIF & target configuration
+        id: cfg
+        env:
+          SERVICE_NAME: ${{ inputs.service_name }}
+          TARGET_ENV: ${{ inputs.environment }}
+          TARGET_REGION: ${{ inputs.region }}
+          VAR_WIF: ${{ secrets.GCP_WIF_PROVIDER || vars.GCP_WIF_PROVIDER }}
+          VAR_FE_SA: ${{ secrets.GCP_FRONTEND_SERVICE_ACCOUNT || vars.GCP_FRONTEND_SERVICE_ACCOUNT }}
+          VAR_BE_SA: ${{ secrets.GCP_BACKEND_SERVICE_ACCOUNT || vars.GCP_BACKEND_SERVICE_ACCOUNT }}
+          VAR_SHARED_SA: ${{ secrets.GCP_SERVICE_ACCOUNT || vars.GCP_SERVICE_ACCOUNT }}
+          VAR_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+          VAR_BUCKET: ${{ vars.ARTIFACT_BUCKET }}
+          VAR_FE_LB_URL: ${{ vars.FRONTEND_LB_URL }}
+          VAR_BE_LB_URL: ${{ vars.BACKEND_LB_URL }}
+        run: |
+          set -euo pipefail
+          if [ -z "$VAR_WIF" ]; then
+            echo "::error::GCP_WIF_PROVIDER is not configured in GitHub Environment '${TARGET_ENV}' or repository variables/secrets."
+            exit 1
+          fi
+
+          if [ "$SERVICE_NAME" = "frontend" ]; then
+            SA_EMAIL="${VAR_FE_SA:-$VAR_SHARED_SA}"
+            HEALTH_PATH="/auth/signin"
+            LB_URL="$VAR_FE_LB_URL"
+          else
+            SA_EMAIL="${VAR_BE_SA:-$VAR_SHARED_SA}"
+            HEALTH_PATH="/"
+            LB_URL="$VAR_BE_LB_URL"
+          fi
+
+          if [ -z "$SA_EMAIL" ]; then
+            echo "::error::Service account email is not configured (set GCP_${SERVICE_NAME^^}_SERVICE_ACCOUNT or GCP_SERVICE_ACCOUNT)."
+            exit 1
+          fi
+
+          PROJECT_ID="${VAR_PROJECT_ID:-encoded-alpha-457108-e8}"
+          MIG_NAME="carshub-${SERVICE_NAME}-mig-${TARGET_ENV}-mig"
+          LB_NAME="carshub-${SERVICE_NAME}-lb-${TARGET_ENV}"
+
+          echo "wif_provider=$VAR_WIF" >> "$GITHUB_OUTPUT"
+          echo "sa_email=$SA_EMAIL" >> "$GITHUB_OUTPUT"
+          echo "project_id=$PROJECT_ID" >> "$GITHUB_OUTPUT"
+          echo "mig_name=$MIG_NAME" >> "$GITHUB_OUTPUT"
+          echo "lb_name=$LB_NAME" >> "$GITHUB_OUTPUT"
+          echo "health_path=$HEALTH_PATH" >> "$GITHUB_OUTPUT"
+          echo "lb_url=$LB_URL" >> "$GITHUB_OUTPUT"
+          echo "artifact_bucket=$VAR_BUCKET" >> "$GITHUB_OUTPUT"
+
+      - name: Download & verify release artifact
+        uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
+        with:
+          name: ${{ inputs.artifact_name }}
+          path: ${{ runner.temp }}/release
+
+      - name: Verify artifact SHA-256 integrity
+        env:
+          TARBALL: ${{ inputs.tarball_filename }}
+          EXPECTED_SHA256: ${{ inputs.artifact_sha256 }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/release"
+          sha256sum -c "${TARBALL}.sha256"
+          ACTUAL_SHA256=$(awk '{print $1}' "${TARBALL}.sha256")
+          if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
+            echo "::error::Checksum mismatch! Expected $EXPECTED_SHA256, got $ACTUAL_SHA256"
+            exit 1
+          fi
+
+      - name: Authenticate to Google Cloud via Workload Identity Federation
+        uses: google-github-actions/auth@71f986410dfbc7added4569d411d040a91dc6935 # v2.1.8
+        with:
+          workload_identity_provider: ${{ steps.cfg.outputs.wif_provider }}
+          service_account: ${{ steps.cfg.outputs.sa_email }}
+          token_format: access_token
+
+      - name: Setup gcloud CLI
+        uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f # v2.2.1
+        with:
+          project_id: ${{ steps.cfg.outputs.project_id }}
+
+      - name: Upload release artifact & SBOM to GCS (if ARTIFACT_BUCKET is configured)
+        id: gcs
+        if: steps.cfg.outputs.artifact_bucket != '' && !inputs.dry_run
+        env:
+          BUCKET: ${{ steps.cfg.outputs.artifact_bucket }}
+          SERVICE_NAME: ${{ inputs.service_name }}
+          SHORT_SHA: ${{ inputs.short_sha }}
+          TARBALL: ${{ inputs.tarball_filename }}
+          SBOM_FILE: ${{ inputs.sbom_filename }}
+        run: |
+          set -euo pipefail
+          GCS_PREFIX="gs://${BUCKET}/releases/${SERVICE_NAME}/${SHORT_SHA}"
+          gcloud storage cp \
+            "$RUNNER_TEMP/release/${TARBALL}" \
+            "$RUNNER_TEMP/release/${TARBALL}.sha256" \
+            "$RUNNER_TEMP/release/${SBOM_FILE}" \
+            "${GCS_PREFIX}/"
+          echo "artifact_uri=${GCS_PREFIX}/${TARBALL}" >> "$GITHUB_OUTPUT"
+
+      - name: Rolling update Regional MIG with automatic rollback
+        id: rollout
+        env:
+          PROJECT_ID: ${{ steps.cfg.outputs.project_id }}
+          REGION: ${{ inputs.region }}
+          MIG_NAME: ${{ steps.cfg.outputs.mig_name }}
+          LB_NAME: ${{ steps.cfg.outputs.lb_name }}
+          LB_URL_OVERRIDE: ${{ steps.cfg.outputs.lb_url }}
+          HEALTH_PATH: ${{ steps.cfg.outputs.health_path }}
+          SERVICE_NAME: ${{ inputs.service_name }}
+          TARGET_ENV: ${{ inputs.environment }}
+          GIT_REF: ${{ inputs.git_ref }}
+          SHORT_SHA: ${{ inputs.short_sha }}
+          ARTIFACT_URI: ${{ steps.gcs.outputs.artifact_uri }}
+          ARTIFACT_SHA256: ${{ inputs.artifact_sha256 }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          DEPLOY_ACTOR: ${{ github.actor }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+
+          echo "Inspecting MIG: $MIG_NAME in $REGION (project: $PROJECT_ID)"
+          PREVIOUS_TEMPLATE=$(gcloud compute instance-groups managed describe "$MIG_NAME" \
+            --project="$PROJECT_ID" \
+            --region="$REGION" \
+            --format='value(versions[0].instanceTemplate)')
+
+          if [ -z "$PREVIOUS_TEMPLATE" ]; then
+            echo "::error::Could not resolve current instanceTemplate for MIG $MIG_NAME"
+            exit 1
+          fi
+          echo "Current active template: $PREVIOUS_TEMPLATE"
+          echo "previous_template=$PREVIOUS_TEMPLATE" >> "$GITHUB_OUTPUT"
+
+          # RFC1035 compliant template name (<= 63 chars, lowercase letters/digits/hyphens)
+          NEW_TEMPLATE_NAME="carshub-${SERVICE_NAME}-${TARGET_ENV}-${SHORT_SHA}-${RUN_NUMBER}"
+          NEW_TEMPLATE_NAME="${NEW_TEMPLATE_NAME:0:63}"
+          NEW_TEMPLATE_NAME="${NEW_TEMPLATE_NAME%-}"
+          export NEW_TEMPLATE_NAME
+          echo "Target template name: $NEW_TEMPLATE_NAME"
+
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "DRY RUN enabled: skipping template creation, MIG rolling update, and smoke test."
+            echo "new_template=$NEW_TEMPLATE_NAME (dry-run)" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          ACCESS_TOKEN=$(gcloud auth print-access-token)
+          curl -sf -H "Authorization: Bearer $ACCESS_TOKEN" "$PREVIOUS_TEMPLATE" -o /tmp/prev_template.json
+
+          python3 - <<'PY'
+          import json, os
+
+          with open("/tmp/prev_template.json") as f:
+              tpl = json.load(f)
+
+          for field in ("id", "selfLink", "selfLinkWithId", "creationTimestamp", "kind"):
+              tpl.pop(field, None)
+
+          tpl["name"] = os.environ["NEW_TEMPLATE_NAME"]
+          props = tpl.setdefault("properties", {})
+          meta = props.setdefault("metadata", {})
+          meta.pop("fingerprint", None)
+          items = meta.get("items", [])
+
+          updates = {
+              "carshub-repo-ref": os.environ["GIT_REF"],
+              "carshub-release-sha": os.environ["GIT_REF"],
+              "carshub-deploy-run": os.environ["RUN_ID"],
+              "carshub-deployed-by": os.environ["DEPLOY_ACTOR"],
+          }
+          if os.environ.get("ARTIFACT_URI"):
+              updates["carshub-artifact-uri"] = os.environ["ARTIFACT_URI"]
+              updates["carshub-artifact-sha256"] = os.environ["ARTIFACT_SHA256"]
+          else:
+              # Ensure stale artifact URI from a previous template does not override git ref
+              items = [it for it in items if it.get("key") not in ("carshub-artifact-uri", "carshub-artifact-sha256")]
+
+          by_key = {it["key"]: it for it in items if "key" in it}
+          for k, v in updates.items():
+              by_key[k] = {"key": k, "value": v}
+          meta["items"] = list(by_key.values())
+
+          labels = props.setdefault("labels", {})
+          labels["release-sha"] = os.environ["SHORT_SHA"].lower()
+
+          with open("/tmp/new_template.json", "w") as f:
+              json.dump(tpl, f)
+          PY
+
+          if [[ "$PREVIOUS_TEMPLATE" == *"/regions/"* ]]; then
+            TPL_ENDPOINT="https://compute.googleapis.com/compute/v1/projects/${PROJECT_ID}/regions/${REGION}/instanceTemplates"
+            OP_REGION_FLAG=(--region="$REGION")
+          else
+            TPL_ENDPOINT="https://compute.googleapis.com/compute/v1/projects/${PROJECT_ID}/global/instanceTemplates"
+            OP_REGION_FLAG=(--global)
+          fi
+
+          curl -sfX POST "$TPL_ENDPOINT" \
+            -H "Authorization: Bearer $ACCESS_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d @/tmp/new_template.json \
+            -o /tmp/create_tpl_op.json
+
+          OP_NAME=$(python3 -c 'import json; print(json.load(open("/tmp/create_tpl_op.json"))["name"])')
+          gcloud compute operations wait "$OP_NAME" --project="$PROJECT_ID" "${OP_REGION_FLAG[@]}" --quiet
+
+          if [[ "$PREVIOUS_TEMPLATE" == *"/regions/"* ]]; then
+            NEW_TEMPLATE_SELF_LINK=$(gcloud compute instance-templates describe "$NEW_TEMPLATE_NAME" \
+              --project="$PROJECT_ID" --region="$REGION" --format='value(selfLink)')
+          else
+            NEW_TEMPLATE_SELF_LINK=$(gcloud compute instance-templates describe "$NEW_TEMPLATE_NAME" \
+              --project="$PROJECT_ID" --format='value(selfLink)')
+          fi
+          echo "Created new template: $NEW_TEMPLATE_SELF_LINK"
+          echo "new_template=$NEW_TEMPLATE_SELF_LINK" >> "$GITHUB_OUTPUT"
+
+          rollback() {
+            echo "::warning::Deployment failed! Rolling back $MIG_NAME to previous template: $PREVIOUS_TEMPLATE"
+            gcloud compute instance-groups managed rolling-action start-update "$MIG_NAME" \
+              --project="$PROJECT_ID" \
+              --region="$REGION" \
+              --version="template=${PREVIOUS_TEMPLATE}" \
+              --type=proactive \
+              --minimal-action=replace \
+              --max-surge=3 \
+              --max-unavailable=0 \
+              --quiet || true
+            gcloud compute instance-groups managed wait-until "$MIG_NAME" \
+              --project="$PROJECT_ID" \
+              --region="$REGION" \
+              --stable \
+              --timeout=900 || true
+          }
+
+          if ! gcloud compute instance-groups managed rolling-action start-update "$MIG_NAME" \
+            --project="$PROJECT_ID" \
+            --region="$REGION" \
+            --version="template=${NEW_TEMPLATE_SELF_LINK}" \
+            --type=proactive \
+            --minimal-action=replace \
+            --max-surge=3 \
+            --max-unavailable=0 \
+            --quiet; then
+            rollback
+            exit 1
+          fi
+
+          echo "Waiting for MIG $MIG_NAME rolling update to stabilize..."
+          if ! gcloud compute instance-groups managed wait-until "$MIG_NAME" \
+            --project="$PROJECT_ID" \
+            --region="$REGION" \
+            --stable \
+            --timeout=900; then
+            rollback
+            exit 1
+          fi
+
+          # Post-deploy smoke test against LB
+          TARGET_URL="$LB_URL_OVERRIDE"
+          if [ -z "$TARGET_URL" ]; then
+            LB_IP=$(gcloud compute forwarding-rules list \
+              --project="$PROJECT_ID" \
+              --filter="name~'${LB_NAME}'" \
+              --limit=1 \
+              --format='value(IPAddress)' || true)
+            if [ -n "$LB_IP" ]; then
+              TARGET_URL="http://${LB_IP}${HEALTH_PATH}"
+            fi
+          else
+            TARGET_URL="${TARGET_URL%/}${HEALTH_PATH}"
+          fi
+
+          if [ -n "$TARGET_URL" ]; then
+            echo "Running post-deploy smoke test against: $TARGET_URL"
+            SMOKE_OK=false
+            for attempt in $(seq 1 18); do
+              HTTP_CODE=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 "$TARGET_URL" || echo "000")
+              echo "Smoke check attempt $attempt: HTTP $HTTP_CODE"
+              if [ "$HTTP_CODE" -ge 200 ] && [ "$HTTP_CODE" -lt 400 ]; then
+                SMOKE_OK=true
+                break
+              fi
+              sleep 10
+            done
+            if [ "$SMOKE_OK" != "true" ]; then
+              echo "::error::Post-deploy smoke test failed at $TARGET_URL"
+              rollback
+              exit 1
+            fi
+          else
+            echo "::warning::Could not resolve forwarding rule IP for $LB_NAME and no LB URL variable set; skipping HTTP smoke check."
+          fi
+
+          # Retain the 5 newest CI-created templates for fast rollback; prune older ones
+          PREFIX="carshub-${SERVICE_NAME}-${TARGET_ENV}-"
+          OLD_TEMPLATES=$(gcloud compute instance-templates list \
+            --project="$PROJECT_ID" \
+            --filter="name~'^${PREFIX}'" \
+            --sort-by="~creationTimestamp" \
+            --format="value(name)" | tail -n +6 || true)
+          for old_tpl in $OLD_TEMPLATES; do
+            if [ -n "$old_tpl" ] && [[ "$PREVIOUS_TEMPLATE" != *"/${old_tpl}" ]]; then
+              gcloud compute instance-templates delete "$old_tpl" --project="$PROJECT_ID" --quiet || true
+            fi
+          done
+
+      - name: Write Deployment Summary
+        if: always()
+        env:
+          SERVICE_NAME: ${{ inputs.service_name }}
+          TARGET_ENV: ${{ inputs.environment }}
+          REGION: ${{ inputs.region }}
+          MIG_NAME: ${{ steps.cfg.outputs.mig_name }}
+          SHORT_SHA: ${{ inputs.short_sha }}
+          PREV_TPL: ${{ steps.rollout.outputs.previous_template }}
+          NEW_TPL: ${{ steps.rollout.outputs.new_template }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          {
+            echo "### MIG Deployment Summary — \`${SERVICE_NAME}\`"
+            echo "- **Environment:** \`${TARGET_ENV}\` (\`${REGION}\`)"
+            echo "- **MIG:** \`${MIG_NAME}\`"
+            echo "- **Commit:** \`${SHORT_SHA}\`"
+            echo "- **Auth:** GCP Workload Identity Federation (OIDC)"
+            echo "- **Dry Run:** \`${DRY_RUN}\`"
+            echo "- **Previous Template:** \`${PREV_TPL:-N/A}\`"
+            echo "- **Deployed Template:** \`${NEW_TPL:-N/A}\`"
+          } >> "$GITHUB_STEP_SUMMARY"

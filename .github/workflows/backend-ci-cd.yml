@@ -1,0 +1,167 @@
+name: Backend CI/CD (DevSecOps -> MIG)
+
+on:
+  push:
+    branches:
+      - develop
+      - staging
+      - main
+    paths:
+      - 'src/backend/api/**'
+      - 'infra/terraform/scripts/user_data_backend.sh'
+      - '.github/workflows/backend-ci-cd.yml'
+      - '.github/workflows/_reusable-node-devsecops.yml'
+      - '.github/workflows/_reusable-gcp-mig-deploy.yml'
+  pull_request:
+    branches:
+      - develop
+      - staging
+      - main
+    paths:
+      - 'src/backend/api/**'
+      - 'infra/terraform/scripts/user_data_backend.sh'
+      - '.github/workflows/backend-ci-cd.yml'
+      - '.github/workflows/_reusable-node-devsecops.yml'
+      - '.github/workflows/_reusable-gcp-mig-deploy.yml'
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Target environment
+        required: true
+        type: choice
+        default: dev
+        options:
+          - dev
+          - staging
+          - prod
+      region:
+        description: Target GCP region
+        required: true
+        type: choice
+        default: us-central1
+        options:
+          - us-central1
+          - us-east1
+      git_ref:
+        description: Optional commit SHA, branch, or tag to deploy/rollback (defaults to current commit)
+        required: false
+        type: string
+        default: ''
+      dry_run:
+        description: Validate DevSecOps checks and MIG deploy plan without mutating GCP
+        required: false
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: backend-${{ github.event.inputs.environment || github.ref_name }}-${{ github.event.inputs.region || 'default' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  resolve_target:
+    name: Resolve Backend Target
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      should_deploy: ${{ steps.resolve.outputs.should_deploy }}
+      environment: ${{ steps.resolve.outputs.environment }}
+      region: ${{ steps.resolve.outputs.region }}
+      deploy_ref: ${{ steps.resolve.outputs.deploy_ref }}
+      dry_run: ${{ steps.resolve.outputs.dry_run }}
+
+    steps:
+      - name: Resolve environment, region, and git ref
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          CURRENT_SHA: ${{ github.sha }}
+          INPUT_ENV: ${{ github.event.inputs.environment }}
+          INPUT_REGION: ${{ github.event.inputs.region }}
+          INPUT_REF: ${{ github.event.inputs.git_ref }}
+          INPUT_DRY_RUN: ${{ github.event.inputs.dry_run }}
+          DEFAULT_REGION: ${{ vars.GCP_REGION }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            echo "should_deploy=false" >> "$GITHUB_OUTPUT"
+            echo "environment=dev" >> "$GITHUB_OUTPUT"
+            echo "region=${DEFAULT_REGION:-us-central1}" >> "$GITHUB_OUTPUT"
+            echo "deploy_ref=$CURRENT_SHA" >> "$GITHUB_OUTPUT"
+            echo "dry_run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TARGET_ENV="$INPUT_ENV"
+            TARGET_REGION="$INPUT_REGION"
+            DEPLOY_REF="${INPUT_REF:-$CURRENT_SHA}"
+            DRY_RUN="${INPUT_DRY_RUN:-false}"
+          else
+            case "$REF_NAME" in
+              develop) TARGET_ENV="dev" ;;
+              staging) TARGET_ENV="staging" ;;
+              main)    TARGET_ENV="prod" ;;
+              *)
+                echo "::error::Unsupported branch '$REF_NAME' for deployment."
+                exit 1
+                ;;
+            esac
+            TARGET_REGION="${DEFAULT_REGION:-us-central1}"
+            DEPLOY_REF="$CURRENT_SHA"
+            DRY_RUN="false"
+          fi
+
+          echo "should_deploy=true" >> "$GITHUB_OUTPUT"
+          echo "environment=$TARGET_ENV" >> "$GITHUB_OUTPUT"
+          echo "region=$TARGET_REGION" >> "$GITHUB_OUTPUT"
+          echo "deploy_ref=$DEPLOY_REF" >> "$GITHUB_OUTPUT"
+          echo "dry_run=$DRY_RUN" >> "$GITHUB_OUTPUT"
+
+  devsecops:
+    name: Backend DevSecOps & Build
+    needs: [resolve_target]
+    uses: ./.github/workflows/_reusable-node-devsecops.yml
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+      id-token: write
+      attestations: write
+    with:
+      service_name: backend
+      working_directory: src/backend/api
+      startup_script_path: infra/terraform/scripts/user_data_backend.sh
+      checkout_ref: ${{ needs.resolve_target.outputs.deploy_ref }}
+      node_version: '22'
+      run_lint: true
+      run_typecheck: false
+      run_tests: true
+      should_package: ${{ needs.resolve_target.outputs.should_deploy == 'true' }}
+      fail_on_audit: true
+      fail_on_trivy: true
+
+  deploy:
+    name: Deploy Backend MIG
+    needs: [resolve_target, devsecops]
+    if: needs.resolve_target.outputs.should_deploy == 'true'
+    uses: ./.github/workflows/_reusable-gcp-mig-deploy.yml
+    permissions:
+      contents: read
+      id-token: write
+    secrets: inherit
+    with:
+      service_name: backend
+      environment: ${{ needs.resolve_target.outputs.environment }}
+      region: ${{ needs.resolve_target.outputs.region }}
+      git_ref: ${{ needs.resolve_target.outputs.deploy_ref }}
+      short_sha: ${{ needs.devsecops.outputs.short_sha }}
+      artifact_name: ${{ needs.devsecops.outputs.artifact_name }}
+      tarball_filename: ${{ needs.devsecops.outputs.tarball_filename }}
+      artifact_sha256: ${{ needs.devsecops.outputs.artifact_sha256 }}
+      sbom_filename: ${{ needs.devsecops.outputs.sbom_filename }}
+      dry_run: ${{ needs.resolve_target.outputs.dry_run == 'true' }}
