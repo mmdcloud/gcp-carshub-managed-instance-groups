@@ -198,7 +198,7 @@ jobs:
 
       - name: Perform CodeQL Analysis
         continue-on-error: true
-        uses: github/codeql-action/analyze@9b3254085494b55a0f7c4c2b3d2d52cc712ce370 # v3.28.10
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v3.28.10
         with:
           category: /language:javascript-typescript-${{ inputs.service_name }}
 
